@@ -231,3 +231,44 @@ initial_streak=1 resulting_streak=1 expected_streak=2
 ```
 
 I ran that specific test using `pytest -q tests/test_streaks.py::test_streak_increments_on_sunday`, which confirms this error.
+
+### Rating a friend's shared song does not notify the original sharer
+
+I reproduced the missing `song_rated` notification with an in-memory SQLite database and the real Flask routes and service code. The test data was:
+
+- Original sharer: user ID `sharer-id`
+- Rater: user ID `rater-id`
+- Friendship: both `sharer-id -> rater-id` and `rater-id -> sharer-id` existed in `friendships`
+- Song: ID `song-id`, title `Shared Track`, with `shared_by="sharer-id"`
+- Rating input: `user_id="rater-id"` and `score=5`
+- Notifications for the sharer before rating: `0`
+
+The reproduction sequence was:
+
+1. Create the sharer and rater as two different users and add the bidirectional friendship rows.
+2. Create `Shared Track` with `shared_by` set to the sharer's ID.
+3. Send `POST /songs/song-id/rate` with JSON `{"user_id": "rater-id", "score": 5}`.
+4. The route calls `notification_service.rate_song()`, which validates the input, creates the `Rating`, and commits it.
+5. Request the sharer's notifications with `GET /users/sharer-id/notifications`.
+6. Compare the persisted result with the expected behavior: the rating exists, but there is no notification whose type is `song_rated` for the original sharer.
+
+The observed HTTP results were:
+
+```text
+POST /songs/song-id/rate
+status: 201
+body: {"score": 5, "song_id": "song-id", "user_id": "rater-id", ...}
+
+GET /users/sharer-id/notifications
+status: 200
+body: {"count": 0, "notifications": []}
+```
+
+A direct database check produced the same result:
+
+```text
+rating_saved=1 saved_score=5
+song_rated_notifications_for_sharer=0 expected=1
+```
+
+The trigger condition is specifically that a user other than the original sharer rates the shared song. `add_to_playlist()` handles the equivalent case by checking `song.shared_by != added_by_user_id` and calling `create_notification()`. `rate_song()` ends immediately after committing and returning the rating, so it never creates the corresponding `song_rated` notification.
