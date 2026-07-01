@@ -305,3 +305,43 @@ expected_listening_now=[]
 ```
 
 This confirms that the endpoint implements "within the last 24 hours," not "listening now." An event from the previous day remains visible until it becomes more than 24 hours old, which is why `yesterday_friend` appears in the feed.
+
+### Playlist retrieval silently drops the final song
+
+I reproduced the missing final song with an in-memory SQLite database, the real `get_playlist_songs()` service, and the playlist HTTP endpoint. The test data was:
+
+- Playlist ID: `playlist-id`
+- Playlist name: `Five Tracks`
+- Five songs titled `Track 1` through `Track 5`
+- Five `playlist_entries` rows with positions `1` through `5`, matching the track numbers
+
+The reproduction sequence was:
+
+1. Create a user and the `Five Tracks` playlist.
+2. Create five songs and insert all five into `playlist_entries` with consecutive positions from `1` to `5`.
+3. Run the same joined, position-ordered query used inside `get_playlist_songs()`. It returns all five songs in the expected order.
+4. Call `get_playlist_songs("playlist-id")`.
+5. Request the same data through `GET /playlists/playlist-id/songs`.
+6. Compare the query result with the service and endpoint results.
+
+The observed result was:
+
+```text
+queried_count=5
+queried_titles=['Track 1', 'Track 2', 'Track 3', 'Track 4', 'Track 5']
+
+service_count=4
+service_titles=['Track 1', 'Track 2', 'Track 3', 'Track 4']
+
+http_status=200
+http_count=4
+```
+
+I also ran the two targeted playlist tests:
+
+```text
+tests/test_playlists.py::test_playlist_returns_all_songs       FAILED: assert 4 == 5
+tests/test_playlists.py::test_playlist_returns_songs_in_order  FAILED: Track 5 is missing
+```
+
+The database query and `position` ordering are correct. The loss occurs afterward when the return expression iterates over `songs[:-1]`; that slice contains every element except the final one. Because the function still returns a valid list and the endpoint responds with HTTP 200, `Track 5` is omitted silently rather than producing an error.
