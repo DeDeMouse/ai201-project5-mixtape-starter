@@ -272,3 +272,36 @@ song_rated_notifications_for_sharer=0 expected=1
 ```
 
 The trigger condition is specifically that a user other than the original sharer rates the shared song. `add_to_playlist()` handles the equivalent case by checking `song.shared_by != added_by_user_id` and calling `create_notification()`. `rate_song()` ends immediately after committing and returning the rating, so it never creates the corresponding `song_rated` notification.
+
+### Friends Listening Now includes a friend who listened yesterday
+
+I reproduced the overly broad feed window with an in-memory SQLite database and the real `GET /feed/<user_id>/listening-now` endpoint. The test data was:
+
+- Feed owner: `viewer-id`
+- Friend inside the configured threshold: `yesterday_friend`
+- That friend's listening event: June 30, 2026 at 21:43:49 UTC, 23 hours before the request
+- Control friend: `old_friend`
+- The control friend's listening event: June 30, 2026 at 19:43:49 UTC, 25 hours before the request
+- Request time: July 1, 2026 at 20:43:49 UTC
+
+Both events occurred on the previous UTC calendar date. The reproduction sequence was:
+
+1. Create the feed owner and two friends, then associate both friends with the feed owner through `friendships`.
+2. Create a song and `ListeningEvent` for `yesterday_friend` with `listened_at = now - 23 hours`.
+3. Create a control song and event for `old_friend` with `listened_at = now - 25 hours`.
+4. Send `GET /feed/viewer-id/listening-now`.
+5. `get_friends_listening_now()` calculates its cutoff as `now - RECENT_THRESHOLD`, where `RECENT_THRESHOLD` is 24 hours.
+6. The query includes the 23-hour-old event because it satisfies `listened_at >= cutoff`, even though the event occurred yesterday. The 25-hour-old control event is excluded.
+
+The observed result was:
+
+```text
+now_utc=2026-07-01T20:43:49.593034+00:00
+event_23h=2026-06-30T21:43:49.593034 is_previous_date=True
+event_25h=2026-06-30T19:43:49.593034 is_previous_date=True
+status=200 count=1
+returned=['yesterday_friend']
+expected_listening_now=[]
+```
+
+This confirms that the endpoint implements "within the last 24 hours," not "listening now." An event from the previous day remains visible until it becomes more than 24 hours old, which is why `yesterday_friend` appears in the feed.
