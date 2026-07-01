@@ -1,0 +1,233 @@
+# Mixtape Codebase Structure
+
+## Architecture overview
+
+Mixtape is a small Flask API organized into three primary layers:
+
+```text
+HTTP request
+    -> Flask blueprint in routes/
+    -> business operation in services/
+    -> SQLAlchemy models and association tables in models.py
+    -> database
+    -> model.to_dict()
+    -> JSON response
+```
+
+## Main files and directories
+
+### `app.py`
+
+Defines the shared Flask-SQLAlchemy `db` object and the `create_app()` application factory. The factory:
+
+- creates and configures the Flask application;
+- defaults to `sqlite:///mixtape.db`, with `DATABASE_URL` and `SECRET_KEY` environment overrides;
+- accepts a configuration dictionary, which allows tests to use an in-memory database;
+- initializes SQLAlchemy;
+- registers the song, playlist, user, and feed blueprints under their URL prefixes; and
+- creates all database tables inside an application context.
+
+### `models.py`
+
+Defines seven SQLAlchemy models:
+
+- `User` stores identity fields, listening-streak state, and creation time. Its relationships expose shared songs, ratings, listening events, notifications, playlists, and friends.
+- `Tag` stores a unique tag name.
+- `Song` stores title, artist, optional album and genre, the sharing user, sharing time, and an optional note. It relates to ratings, listening events, and tags.
+- `ListeningEvent` records that one user listened to one song at a particular time. Feed data is derived from these records.
+- `Rating` stores a user's 1–5 score for a song. A unique constraint on `(user_id, song_id)` permits only one rating per user/song pair.
+- `Playlist` stores its name, creator, creation time, collaboration flag, and related songs.
+- `Notification` stores a recipient, type, human-readable body, creation time, and read state.
+
+It also defines three association tables:
+
+- `friendships` is a self-referential user-to-user many-to-many table. The application inserts both directions when it wants a friendship to be bidirectional.
+- `song_tags` is the many-to-many join between songs and tags.
+- `playlist_entries` is the many-to-many join between playlists and songs. In addition to both foreign keys, it stores explicit `position`, `added_by`, and `added_at` metadata. Playlist ordering therefore comes from `position`, not implicit insertion order.
+
+### `routes/`
+
+Each route module defines a Flask blueprint for one API area.
+
+- `routes/songs.py` exposes song search, song detail, rating, and listen endpoints. It delegates to `search_service`, `notification_service`, and `streak_service`.
+- `routes/playlists.py` exposes playlist creation, metadata retrieval, ordered-song retrieval, and song addition. It delegates to `playlist_service` and `notification_service`.
+- `routes/users.py` exposes user details, streaks, notifications, and marking notifications read. Most operations delegate to services, although `get_user()` queries the `User` model directly.
+- `routes/feed.py` exposes the friends-listening-now and general activity feeds through `feed_service`.
+- `routes/__init__.py` is an empty package marker.
+
+The registered endpoint groups are:
+
+| Prefix | Main endpoints | Responsibility |
+| --- | --- | --- |
+| `/songs` | search, detail, rate, listen | Song discovery and user interactions |
+| `/playlists` | create, detail, list songs, add song | Playlist management |
+| `/users` | profile, streak, notifications | User state and notification access |
+| `/feed` | listening now, activity | Friend listening activity |
+
+### `services/`
+
+The service modules group business operations by feature:
+
+- `streak_service.py`
+  - `record_listening_event()` creates a `ListeningEvent`, calls `update_listening_streak()`, and commits both changes.
+  - `update_listening_streak()` starts, preserves, increments, or resets a user's streak based on calendar-day differences.
+  - `get_streak()` retrieves the stored streak for a user.
+- `feed_service.py`
+  - `get_friends_listening_now()` finds listening events from the requesting user's friends within `RECENT_THRESHOLD`, orders them newest first, and keeps only the newest event per friend.
+  - `get_activity_feed()` returns up to 20 of the friends' most recent listening events without the recency filter or per-friend deduplication.
+  - Both functions assemble response objects from `User`, `Song`, and `ListeningEvent` data. There is no persistent `Feed` model.
+- `search_service.py`
+  - `search_songs()` performs a case-insensitive partial match against song title or artist and serializes matching songs with their tags.
+  - `get_song()` retrieves and serializes one song by ID.
+- `playlist_service.py`
+  - `create_playlist()` validates the creator, creates the playlist, and commits it.
+  - `get_playlist_songs()` joins through `playlist_entries` and orders songs by the association table's `position` column.
+  - `get_playlist()` returns playlist metadata.
+  - `get_user_playlists()` returns playlists created by a particular user, although no current route calls it.
+- `notification_service.py`
+  - `create_notification()` creates and commits a notification.
+  - `add_to_playlist()` validates the song, adding user, and playlist; adds the song if it is absent; and notifies the song's original sharer when someone else adds it.
+  - `rate_song()` validates the score, song, and user, then creates or updates the user's `Rating` record.
+  - `get_notifications()` retrieves a user's notifications newest first, optionally filtering to unread records.
+  - `mark_as_read()` updates and commits a notification's read state.
+- `services/__init__.py` is an empty package marker.
+
+### `seed_data.py`
+
+Recreates the database and populates representative development data: users, bidirectional friendship rows, tags, songs, listening events, playlists with positioned entries, and a notification. It deliberately includes songs with different tag counts, old and recent listening activity, and multi-song playlists so the service behavior can be exercised.
+
+### `tests/`
+
+The pytest suite tests service functions directly rather than going through Flask's HTTP test client:
+
+- `test_streaks.py` covers initial, same-day, consecutive-day, skipped-day, and Sunday streak behavior.
+- `test_search.py` covers title/artist matching, empty results, and duplicate prevention for songs with zero, one, or multiple tags.
+- `test_playlists.py` covers complete and correctly ordered playlist retrieval and empty playlists.
+
+Each test module creates an application configured with an in-memory SQLite database and builds only the fixture data needed by that service.
+
+## Data flow
+
+### Application startup
+
+```text
+create_app()
+    -> apply default and supplied configuration
+    -> db.init_app(app)
+    -> import and register four blueprints
+    -> db.create_all()
+    -> return Flask application
+```
+
+### User searches for a song
+
+```text
+GET /songs/search?q=<query>
+    -> routes.songs.search()
+    -> services.search_service.search_songs(query)
+    -> query Song with a case-insensitive title/artist filter
+    -> Song.to_dict() for each result, including tag names
+    -> JSON {"results": [...], "count": n}
+```
+
+### User listens to a song and the event appears in friends' feeds
+
+```text
+POST /songs/<song_id>/listen
+    -> routes.songs.listen()
+    -> services.streak_service.record_listening_event(user_id, song_id)
+    -> create ListeningEvent
+    -> update_listening_streak(user, now)
+    -> commit
+```
+
+The event is not copied into separate feed records. When a friend later requests a feed, it is calculated from listening events:
+```text
+GET /feed/<friend_id>/listening-now
+    -> routes.feed.listening_now()
+    -> services.feed_service.get_friends_listening_now(friend_id)
+    -> load requesting user and their friend IDs
+    -> query recent ListeningEvent rows for those IDs
+    -> keep the newest event per friend
+    -> load and serialize each friend and song
+    -> JSON feed
+```
+
+### User rates a song
+
+```text
+POST /songs/<song_id>/rate
+    -> routes.songs.rate()
+    -> services.notification_service.rate_song(user_id, song_id, score)
+    -> validate score, song, and user
+    -> find existing Rating for the user/song pair
+    -> update it or create a new Rating
+    -> commit
+    -> Rating.to_dict()
+    -> JSON response
+```
+
+### User adds a song to a playlist
+
+```text
+POST /playlists/<playlist_id>/songs
+    -> routes.playlists.add_song()
+    -> services.notification_service.add_to_playlist(playlist_id, song_id, added_by)
+    -> validate Song, User, and Playlist
+    -> append and commit the song if it is not already present
+    -> if the adder is not the original sharer:
+         create_notification(..., "song_added_to_playlist", ...)
+         -> commit notification
+    -> JSON success response
+```
+
+Reading a playlist takes a separate path: `GET /playlists/<playlist_id>/songs` calls `playlist_service.get_playlist_songs()`, which joins `Song` to `playlist_entries`, filters by playlist, orders by `position`, and serializes the songs.
+
+### User reads notifications
+
+```text
+GET /users/<user_id>/notifications?unread_only=true|false
+    -> routes.users.notifications()
+    -> notification_service.get_notifications(user_id, unread_only)
+    -> filter Notification by recipient and optional read state
+    -> order newest first
+    -> Notification.to_dict()
+    -> JSON response
+
+POST /users/notifications/<notification_id>/read
+    -> routes.users.read_notification()
+    -> notification_service.mark_as_read(notification_id)
+    -> set read = True
+    -> commit
+```
+
+## How You Reproduced It
+
+### Listening streak resets instead of incrementing on Sunday
+
+I reproduced the boundary condition in `services/streak_service.py` with the following user state and timestamps:
+
+- Initial `listening_streak`: `1`
+- `last_listened_at`: Saturday, June 15, 2024 at 12:00 UTC
+- Next listen time (`now`): Sunday, June 16, 2024 at 12:00 UTC
+
+The reproduction sequence was:
+
+1. Start with a user whose streak is `1` and whose last listen was Saturday.
+2. Pass the user and the Sunday timestamp to `update_listening_streak()`.
+3. The function calculates `days_since_last == 1`, so the listens are on consecutive calendar days.
+4. Python returns `6` for `today.weekday()` on Sunday.
+5. The condition `days_since_last == 1 and today.weekday() != 6` therefore evaluates to `False`.
+6. Execution enters the `else` branch and assigns `user.listening_streak = 1` instead of incrementing it to `2`.
+
+I evaluated the relevant date and branch values directly and observed:
+
+```text
+last=2024-06-15T12:00:00+00:00 weekday=5
+now=2024-06-16T12:00:00+00:00 weekday=6
+days_since_last=1
+condition=False
+initial_streak=1 resulting_streak=1 expected_streak=2
+```
+
+I ran that specific test using `pytest -q tests/test_streaks.py::test_streak_increments_on_sunday`, which confirms this error.
