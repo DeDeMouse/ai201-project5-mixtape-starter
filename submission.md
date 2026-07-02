@@ -1,5 +1,27 @@
 # Mixtape Codebase Structure
 
+## AI usage
+
+I used an AI coding assistant (Claude Code) throughout this project, mainly to orient myself in an unfamiliar Flask codebase and to pressure-test my reasoning about each bug before fixing it.
+
+**What I asked it to explain, trace, or summarize**
+
+- Explain `models.py`: its purpose, the seven models, the association tables, and what each `to_dict()` does.
+- Trace end-to-end how a song reaches a user's feed across `routes/` and `services/`, the write path (`listen` → `record_listening_event` → commit `ListeningEvent`) and the read path (`listening_now` → `get_friends_listening_now`).
+- Judge whether specific behaviors were actually bugs before I committed to a fix (the missing `song_rated` notification, the 24-hour "listening now" window, the playlist and search issues).
+
+**What it helped me understand**
+
+- The layered request flow (routes → services → models) and that feeds are *derived* from `ListeningEvent` rows rather than stored.
+- Precise root causes: the Sunday `weekday() != 6` streak guard, the `songs[:-1]` slice dropping the last playlist song, and `rate_song()` never notifying the sharer the way `add_to_playlist()` does.
+
+**Where I had to verify myself, or the AI was incomplete / off**
+
+- **Search "duplicate" bug:** the AI could not confirm my premise from reading the code, when we actually ran it, the song appeared only *once* and the test passed. Only after empirical checking did we establish that the `outerjoin(song_tags)` really does fan out to one row per tag, but the duplication is *masked* by SQLAlchemy's legacy-`Query` auto-dedup, a latent bug, not an active one. I had to verify at runtime rather than trust the first explanation.
+- **Listening-now threshold:** the reproduction alone didn't uniquely determine the correct window, the AI inferred 30 minutes from `seed_data.py`'s intent. I checked that against the seed's expectations instead of accepting the number blindly.
+- **`models.py` walkthrough** flagged missing null-checks on timestamp `to_dict()` calls as a "candidate bug." That was a plausible lead that turned out not to be a real defect, a reminder to treat the AI's suggestions as leads to check, not conclusions.
+- After every fix I re-ran the full test suite, and I confirmed via `git stash` that the two pre-existing playlist failures were unrelated before trusting the AI's attribution.
+
 ## Architecture overview
 
 Mixtape is a small Flask API organized into three primary layers:
@@ -20,11 +42,11 @@ HTTP request
 
 Defines the shared Flask-SQLAlchemy `db` object and the `create_app()` application factory. The factory:
 
-- creates and configures the Flask application;
-- defaults to `sqlite:///mixtape.db`, with `DATABASE_URL` and `SECRET_KEY` environment overrides;
-- accepts a configuration dictionary, which allows tests to use an in-memory database;
-- initializes SQLAlchemy;
-- registers the song, playlist, user, and feed blueprints under their URL prefixes; and
+- creates and configures the Flask application,
+- defaults to `sqlite:///mixtape.db`, with `DATABASE_URL` and `SECRET_KEY` environment overrides,
+- accepts a configuration dictionary, which allows tests to use an in-memory database,
+- initializes SQLAlchemy,
+- registers the song, playlist, user, and feed blueprints under their URL prefixes, and
 - creates all database tables inside an application context.
 
 ### `models.py`
@@ -86,7 +108,7 @@ The service modules group business operations by feature:
   - `get_user_playlists()` returns playlists created by a particular user, although no current route calls it.
 - `notification_service.py`
   - `create_notification()` creates and commits a notification.
-  - `add_to_playlist()` validates the song, adding user, and playlist; adds the song if it is absent; and notifies the song's original sharer when someone else adds it.
+  - `add_to_playlist()` validates the song, adding user, and playlist, adds the song if it is absent, and notifies the song's original sharer when someone else adds it.
   - `rate_song()` validates the score, song, and user, then creates or updates the user's `Rating` record.
   - `get_notifications()` retrieves a user's notifications newest first, optionally filtering to unread records.
   - `mark_as_read()` updates and commits a notification's read state.
@@ -201,9 +223,9 @@ POST /users/notifications/<notification_id>/read
     -> commit
 ```
 
-## How You Reproduced It
+## Bug Reproduction
 
-### Listening streak resets instead of incrementing on Sunday
+### 1. Listening streak resets instead of incrementing on Sunday
 
 I reproduced the boundary condition in `services/streak_service.py` with the following user state and timestamps:
 
@@ -232,7 +254,86 @@ initial_streak=1 resulting_streak=1 expected_streak=2
 
 I ran that specific test using `pytest -q tests/test_streaks.py::test_streak_increments_on_sunday`, which confirms this error.
 
-### Rating a friend's shared song does not notify the original sharer
+### 2. Friends Listening Now includes a friend who listened yesterday
+
+I reproduced the overly broad feed window with an in-memory SQLite database and the real `GET /feed/<user_id>/listening-now` endpoint. The test data was:
+
+- Feed owner: `viewer-id`
+- Friend inside the configured threshold: `yesterday_friend`
+- That friend's listening event: June 30, 2026 at 21:43:49 UTC, 23 hours before the request
+- Control friend: `old_friend`
+- The control friend's listening event: June 30, 2026 at 19:43:49 UTC, 25 hours before the request
+- Request time: July 1, 2026 at 20:43:49 UTC
+
+Both events occurred on the previous UTC calendar date. The reproduction sequence was:
+
+1. Create the feed owner and two friends, then associate both friends with the feed owner through `friendships`.
+
+2. Create a song and `ListeningEvent` for `yesterday_friend` with `listened_at = now - 23 hours`.
+
+3. Create a control song and event for `old_friend` with `listened_at = now - 25 hours`.
+
+4. Send `GET /feed/viewer-id/listening-now`.
+
+5. `get_friends_listening_now()` calculates its cutoff as `now - RECENT_THRESHOLD`, where `RECENT_THRESHOLD` is 24 hours.
+
+6. The query includes the 23-hour-old event because it satisfies `listened_at >= cutoff`, even though the event occurred yesterday. The 25-hour-old control event is excluded.
+
+The observed result was:
+
+```text
+now_utc=2026-07-01T20:43:49.593034+00:00
+event_23h=2026-06-30T21:43:49.593034 is_previous_date=True
+event_25h=2026-06-30T19:43:49.593034 is_previous_date=True
+status=200 count=1
+returned=['yesterday_friend']
+expected_listening_now=[]
+```
+
+This confirms that the endpoint implements "within the last 24 hours," not "listening now." An event from the previous day remains visible until it becomes more than 24 hours old, which is why `yesterday_friend` appears in the feed.
+
+### 3. Song search outer join produces one row per tag
+
+I tested the duplicate-search condition with an in-memory SQLite database and a song that had three tags. The test data was:
+
+- Song ID: `song-id`
+- Title: `Crown Heights Anthem`
+- Artist: `Borough Kings`
+- Search query: `Crown Heights`
+- Associated tags: `rap`, `hip-hop`, and `boom bap`
+
+The reproduction sequence was:
+
+1. Create the song and three `Tag` records.
+2. Insert three `song_tags` rows, one for each tag associated with the same song.
+3. Run the `outerjoin` from `search_songs()` while selecting the song ID and title, so the underlying joined rows are visible.
+4. Call `search_songs("Crown Heights")` through the service.
+5. Send `GET /songs/search?q=Crown%20Heights` through the HTTP endpoint.
+6. Compare the joined row count with the serialized service and endpoint counts.
+
+The join-level duplication was reproduced:
+
+```text
+tag_count=3
+tags=['rap', 'hip-hop', 'boom bap']
+joined_row_count=3
+joined_rows=[
+  ('song-id', 'Crown Heights Anthem'),
+  ('song-id', 'Crown Heights Anthem'),
+  ('song-id', 'Crown Heights Anthem')
+]
+```
+
+Each `song_tags` match produces a separate SQL result row for the same song. A song with two tags would similarly produce two rows, which is the source of the reported duplicate-search behavior when those rows are serialized independently.
+
+In the currently installed SQLAlchemy 2.0.51 environment, the legacy `db.session.query(Song).all()` call automatically deduplicates full ORM entities by primary key. Consequently, the duplicate rows are masked before `search_songs()` serializes them:
+
+```text
+service_count=1 service_titles=['Crown Heights Anthem']
+http_status=200 http_count=1 http_titles=['Crown Heights Anthem']
+```
+
+### 4. Rating a friend's shared song does not notify the original sharer
 
 I reproduced the missing `song_rated` notification with an in-memory SQLite database and the real Flask routes and service code. The test data was:
 
@@ -273,40 +374,7 @@ song_rated_notifications_for_sharer=0 expected=1
 
 The trigger condition is specifically that a user other than the original sharer rates the shared song. `add_to_playlist()` handles the equivalent case by checking `song.shared_by != added_by_user_id` and calling `create_notification()`. `rate_song()` ends immediately after committing and returning the rating, so it never creates the corresponding `song_rated` notification.
 
-### Friends Listening Now includes a friend who listened yesterday
-
-I reproduced the overly broad feed window with an in-memory SQLite database and the real `GET /feed/<user_id>/listening-now` endpoint. The test data was:
-
-- Feed owner: `viewer-id`
-- Friend inside the configured threshold: `yesterday_friend`
-- That friend's listening event: June 30, 2026 at 21:43:49 UTC, 23 hours before the request
-- Control friend: `old_friend`
-- The control friend's listening event: June 30, 2026 at 19:43:49 UTC, 25 hours before the request
-- Request time: July 1, 2026 at 20:43:49 UTC
-
-Both events occurred on the previous UTC calendar date. The reproduction sequence was:
-
-1. Create the feed owner and two friends, then associate both friends with the feed owner through `friendships`.
-2. Create a song and `ListeningEvent` for `yesterday_friend` with `listened_at = now - 23 hours`.
-3. Create a control song and event for `old_friend` with `listened_at = now - 25 hours`.
-4. Send `GET /feed/viewer-id/listening-now`.
-5. `get_friends_listening_now()` calculates its cutoff as `now - RECENT_THRESHOLD`, where `RECENT_THRESHOLD` is 24 hours.
-6. The query includes the 23-hour-old event because it satisfies `listened_at >= cutoff`, even though the event occurred yesterday. The 25-hour-old control event is excluded.
-
-The observed result was:
-
-```text
-now_utc=2026-07-01T20:43:49.593034+00:00
-event_23h=2026-06-30T21:43:49.593034 is_previous_date=True
-event_25h=2026-06-30T19:43:49.593034 is_previous_date=True
-status=200 count=1
-returned=['yesterday_friend']
-expected_listening_now=[]
-```
-
-This confirms that the endpoint implements "within the last 24 hours," not "listening now." An event from the previous day remains visible until it becomes more than 24 hours old, which is why `yesterday_friend` appears in the feed.
-
-### Playlist retrieval silently drops the final song
+### 5. Playlist retrieval silently drops the final song
 
 I reproduced the missing final song with an in-memory SQLite database, the real `get_playlist_songs()` service, and the playlist HTTP endpoint. The test data was:
 
@@ -344,4 +412,4 @@ tests/test_playlists.py::test_playlist_returns_all_songs       FAILED: assert 4 
 tests/test_playlists.py::test_playlist_returns_songs_in_order  FAILED: Track 5 is missing
 ```
 
-The database query and `position` ordering are correct. The loss occurs afterward when the return expression iterates over `songs[:-1]`; that slice contains every element except the final one. Because the function still returns a valid list and the endpoint responds with HTTP 200, `Track 5` is omitted silently rather than producing an error.
+The database query and `position` ordering are correct. The loss occurs afterward when the return expression iterates over `songs[:-1]`, that slice contains every element except the final one. Because the function still returns a valid list and the endpoint responds with HTTP 200, `Track 5` is omitted silently rather than producing an error.
